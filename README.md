@@ -1,275 +1,232 @@
-# Corrective RAG
+# 🤖 Corrective RAG
 
-Hệ thống hỏi đáp tài liệu thông minh với khả năng tự đánh giá và bổ sung thông tin từ web khi cần.
+> **Retrieval-Augmented Generation với cơ chế tự động sửa lỗi** — kết hợp Milvus vector search, Gemini LLM, và FireCrawl web search để trả lời chính xác ngay cả khi tài liệu nội bộ không đủ thông tin.
 
 ---
 
-## Yêu cầu hệ thống
+## Workflow Architecture
+
+![Corrective RAG Workflow](./asset/workflow.gif)
+
+### Các bước xử lý
+
+```
+User Query
+    │
+    ▼
+┌─────────┐    ┌──────────┐    ┌──────────────┐    ┌───────────┐    ┌──────────┐
+│  Router │───▶│ Retrieve │───▶│  Relevance   │───▶│ Aggregate │───▶│ Generate │──▶ Answer
+│  (LLM)  │    │ (Milvus) │    │  Check       │    │           │    │ (Gemini) │
+└────┬────┘    └──────────┘    └──────┬───────┘    └─────▲─────┘    └──────────┘
+     │                                │ fallback          │
+     │ direct                         ▼                   │
+     │                         ┌──────────────┐           │
+     │                         │  Web Search  │───────────┘
+     │                         │ (FireCrawl)  │
+     └────────────────────────▶└──────────────┘
+          web
+```
+
+#### 1. **Router** — Phân loại câu hỏi
+
+LLM phân tích câu hỏi và route vào 1 trong 3 luồng:
+
+| Route    | Khi nào                      | Ví dụ                   |
+| -------- | ---------------------------- | ----------------------- |
+| `rag`    | Câu hỏi về tài liệu nội bộ   | "Học phí là bao nhiêu?" |
+| `web`    | Cần thông tin thời gian thực | "Thời tiết hôm nay?"    |
+| `direct` | Câu hỏi phổ thông / chào hỏi | "2 + 2 bằng mấy?"       |
+
+#### 2. **Retrieve** — Vector Search
+
+- Embed query bằng Google Embedding API
+- Tìm top-K chunks gần nhất trong **Milvus** (COSINE similarity, HNSW index)
+- Dùng **Parent-Child Chunking**: search trên child chunk nhỏ → trả về parent chunk đầy đủ ngữ cảnh
+
+#### 3. **Relevance Check** — Đánh giá chất lượng
+
+- So sánh COSINE score với ngưỡng (mặc định `0.75`)
+- Chunk có score thấp → trigger Web Search fallback
+- Chunk đủ tốt → đi thẳng vào Aggregate
+
+#### 4. **Web Search** — FireCrawl fallback
+
+- Được kích hoạt khi không có chunk nào đủ relevant
+- Tìm kiếm web và crawl nội dung trang
+- Kết quả được merge vào context
+
+#### 5. **Aggregate** — Gộp context
+
+- Dedup theo `parent_id` (tránh trùng lặp)
+- Sort: vector DB trước, web sau
+- Cắt theo `MAX_TOTAL_CHARS = 12,000`
+
+#### 6. **Generate** — Sinh câu trả lời
+
+- Build prompt với context + lịch sử hội thoại (sliding window 5 turns)
+- Gọi **Gemini** để sinh câu trả lời
+- Trả về kèm sources và route info
+
+---
+
+## Cài đặt
+
+### Yêu cầu
 
 - Python 3.10+
-- Conda (khuyến nghị)
-- Docker Desktop
-- Git
+- Node.js 18+
+- Docker (cho Milvus)
 
----
-
-## Cài đặt lần đầu
-
-### 1. Clone project
+### 1. Clone & cài dependencies
 
 ```bash
-git clone <repo-url>
+git clone https://github.com/your-repo/corrective-rag
 cd corrective-rag
-```
-
-### 2. Tạo môi trường Conda
-
-```bash
-conda create -n corrective-rag python=3.10
-conda activate corrective-rag
-```
-
-### 3. Cài dependencies
-
-```bash
 pip install -r requirements.txt
 ```
 
-### 4. Cấu hình biến môi trường
-
-Tạo file `.env` ở root project:
+### 2. Cấu hình `.env`
 
 ```env
-# ── Gemini API Keys (xoay vòng tự động khi rate limit) ──────
-GOOGLE_API_KEY=AIza-key1
-GOOGLE_API_KEY_2=AIza-key2
-GOOGLE_API_KEY_3=AIza-key3
-GOOGLE_API_KEY_4=AIza-key4
-GOOGLE_API_KEY_5=AIza-key5
+# Google Gemini
+GOOGLE_API_KEYS=key1,key2,key3   # nhiều key để tránh rate limit
 
-# ── Firecrawl (web search fallback) ─────────────────────────
-FIRECRAWL_API_KEY=fc-xxxxxxxxxxxx
-
-# ── Milvus (để mặc định nếu chạy local Docker) ──────────────
+# Milvus
 MILVUS_HOST=localhost
 MILVUS_PORT=19530
 
-# ── Model ────────────────────────────────────────────────────
-LLM_MODEL=gemini-2.0-flash
-EMBEDDING_MODEL=models/gemini-embedding-001
+# FireCrawl
+FIRECRAWL_API_KEY=your_key
 
-# ── Retrieval ────────────────────────────────────────────────
+# Model config
+LLM_MODEL=gemini-1.5-flash
+EMBEDDING_MODEL=models/embedding-001
+EMBEDDING_DIM=768
 TOP_K=5
-RELEVANCE_THRESHOLD=0.3
+RELEVANCE_THRESHOLD=0.75
 ```
 
-> **Lấy Gemini API key miễn phí:** https://aistudio.google.com/apikey  
-> **Lấy Firecrawl API key miễn phí:** https://firecrawl.dev (500 credits/tháng)
-
-### 5. Khởi động Milvus (Docker)
+### 3. Khởi động Milvus
 
 ```bash
-# Không cần activate env — Docker chạy độc lập
-docker compose up -d
-
-# Kiểm tra trạng thái — chờ tất cả healthy
-docker compose ps
+docker run -d --name milvus \
+  -p 19530:19530 -p 9091:9091 \
+  milvusdb/milvus:latest standalone
 ```
 
-Output mong đợi:
+### 4. Chạy Backend
 
+```bash
+# Windows PowerShell
+$env:PYTHONPATH = "F:\path\to\corrective-rag"
+python -m uvicorn src.api.main:app --reload
+
+# Linux / macOS
+PYTHONPATH=. uvicorn src.api.main:app --reload
 ```
-NAME                STATUS
-milvus-etcd         running (healthy)
-milvus-minio        running (healthy)
-milvus-standalone   running (healthy)
+
+### 5. Chạy Frontend
+
+```bash
+cd rag-frontend
+npm install
+npm run dev
 ```
+
+Mở `http://localhost:3000`
 
 ---
 
-## Chạy ứng dụng
-
-### API Server
-
-```bash
-conda activate corrective-rag
-uvicorn api:app --reload --port 8000
-```
-
-Mở Swagger UI: http://localhost:8000/docs
-
-### Chat CLI (terminal)
-
-```bash
-conda activate corrective-rag
-python main.py
-```
-
-### Ingest file tài liệu (CLI)
-
-```bash
-# Ingest 1 file
-python main.py ingest "data/documents/tai-lieu.pdf"
-
-# Ingest toàn bộ thư mục
-python main.py ingest data/documents/
-```
-
----
-
-## Sử dụng API
-
-### Upload file
-
-```bash
-curl -X POST http://localhost:8000/upload \
-  -F "file=@tai-lieu.pdf"
-```
-
-Response:
-
-```json
-{
-  "session_id": "abc-123-def",
-  "filename": "tai-lieu.pdf",
-  "chunks": 48,
-  "message": "Đã ingest thành công 48 chunks"
-}
-```
-
-### Hỏi đáp
-
-```bash
-curl -X POST http://localhost:8000/query \
-  -H "Content-Type: application/json" \
-  -H "x-session-id: abc-123-def" \
-  -d '{"query": "học phí là bao nhiêu?"}'
-```
-
-Response:
-
-```json
-{
-  "query": "học phí là bao nhiêu?",
-  "answer": "Học phí 12 tuần là NT$33,000...",
-  "sources": ["tai-lieu.pdf"],
-  "used_web_search": false,
-  "route": "rag",
-  "session_id": "abc-123-def"
-}
-```
-
-### Xóa lịch sử hội thoại
-
-```bash
-curl -X POST http://localhost:8000/clear \
-  -H "x-session-id: abc-123-def"
-```
-
-### Xóa toàn bộ session
-
-```bash
-curl -X DELETE http://localhost:8000/session \
-  -H "x-session-id: abc-123-def"
-```
-
----
-
-## Cấu trúc project
+## Cấu trúc thư mục
 
 ```
 corrective-rag/
-├── main.py                  # Entry point CLI
-├── api.py                   # FastAPI server
-├── docker-compose.yml       # Milvus stack
-├── requirements.txt
-├── .env                     # API keys (không commit)
+├── rag-frontend/              # React app (Vite)
+│   └── src/App.jsx
 │
 ├── src/
-│   ├── config.py            # Cấu hình tập trung
-│   ├── utils/
-│   │   ├── key_manager.py   # Xoay API key tự động
-│   │   └── llm_client.py    # Gemini LLM wrapper
+│   ├── api/main.py            # FastAPI server
+│   ├── agent/graph.py         # LangGraph workflow
 │   ├── ingestion/
-│   │   ├── chunker.py       # Parent-Child chunking
-│   │   ├── embedder.py      # Gemini embedding
-│   │   └── pipeline.py      # Ingestion pipeline
+│   │   ├── chunker.py         # Parent-Child SemanticChunker
+│   │   ├── embedder.py        # Google Embedding
+│   │   └── pipeline.py        # Ingestion orchestrator
 │   ├── retrieval/
-│   │   ├── milvus_client.py # Milvus CRUD
-│   │   └── retriever.py     # Vector search
+│   │   ├── retriever.py
+│   │   └── milvus_client.py
 │   ├── evaluation/
-│   │   └── relevance_checker.py  # LLM-as-Judge
-│   ├── tools/
-│   │   └── firecrawl_tool.py     # Web search
-│   ├── aggregation/
-│   │   └── aggregator.py    # Merge contexts
+│   │   └── relevance_checker.py
 │   ├── generation/
-│   │   └── generator.py     # LLM generation + history
-│   └── agent/
-│       └── graph.py         # LangGraph workflow
+│   │   └── generator.py       # Gemini + sliding window history
+│   ├── aggregation/
+│   │   └── aggregator.py
+│   ├── tools/
+│   │   └── firecrawl_tool.py
+│   ├── utils/
+│   │   └── key_manager.py     # Multi-key rotation
+│   └── config.py
 │
-└── data/
-    └── documents/           # Upload files vào đây
+├── data/documents/            # Upload PDF/TXT vào đây
+├── .env
+└── requirements.txt
 ```
 
 ---
 
-## Pipeline hoạt động như thế nào
+## API Endpoints
 
-```
-User gửi câu hỏi
-        ↓
-   Router (LLM phân loại)
-        ↓
-┌───────┬────────┬─────────┐
-│ direct│  rag   │   web   │
-│       │        │         │
-│  LLM  │Retrieve│  Web    │
-│ trực  │→Check  │ Search  │
-│ tiếp  │→Search?│         │
-└───────┴────────┴─────────┘
-        ↓
-   LLM Generate
-        ↓
-   Trả lời user
-```
+| Method | Endpoint  | Mô tả                    |
+| ------ | --------- | ------------------------ |
+| `GET`  | `/health` | Kiểm tra server          |
+| `POST` | `/upload` | Upload & ingest tài liệu |
+| `POST` | `/query`  | Hỏi đáp                  |
+| `POST` | `/clear`  | Xóa lịch sử hội thoại    |
 
-| Route  | Khi nào dùng                                   | Số API calls |
-| ------ | ---------------------------------------------- | ------------ |
-| direct | Chào hỏi, toán, lập trình, kiến thức phổ thông | 2            |
-| rag    | Câu hỏi về tài liệu đã upload                  | 7-8          |
-| web    | Thời tiết, tin tức, thông tin thời gian thực   | 3            |
-
----
-
-## Quản lý Docker hàng ngày
+### Ví dụ
 
 ```bash
-# Khởi động Milvus
-docker compose up -d
+# Upload tài liệu
+curl -X POST http://localhost:8000/upload \
+  -F "file=@document.pdf"
 
-# Tắt (giữ data)
-docker compose stop
+# Hỏi đáp
+curl -X POST http://localhost:8000/query \
+  -H "Content-Type: application/json" \
+  -d '{"query": "Học phí là bao nhiêu?"}'
+```
 
-# Xem logs nếu lỗi
-docker compose logs milvus
+Response:
 
-# Xóa toàn bộ data (reset)
-docker compose down -v
+```json
+{
+  "query": "Học phí là bao nhiêu?",
+  "answer": "Học phí 12 tuần: NT$33,000...",
+  "sources": ["data/documents/thanh hoa.pdf"],
+  "used_web_search": false,
+  "route": "rag"
+}
 ```
 
 ---
 
-## Lưu ý về Rate Limit
+## Key Features
 
-Free tier Gemini giới hạn **100 requests/phút/key**.
+- **Parent-Child Chunking** — Search chính xác trên child chunk, trả về parent chunk đầy đủ ngữ cảnh
+- **Multi-key Rotation** — Tự động xoay API key khi bị rate limit
+- **3-route Router** — Phân loại câu hỏi thông minh trước khi xử lý
+- **Sliding Window History** — Giữ 5 lượt hội thoại gần nhất cho context
+- **COSINE + HNSW** — Vector search nhanh và chính xác
 
-Giải pháp: thêm nhiều API key vào `.env` — hệ thống tự xoay vòng:
+---
 
-```
-3 keys  → 300 req/phút  (~30 users đồng thời)
-5 keys  → 500 req/phút  (~50 users đồng thời)
-10 keys → 1000 req/phút (~100 users đồng thời)
-```
+## Tech Stack
 
-Mỗi Gmail account = 1 API key miễn phí tại https://aistudio.google.com/apikey
+| Layer         | Technology                      |
+| ------------- | ------------------------------- |
+| LLM           | Google Gemini 1.5 Flash         |
+| Embedding     | Google Embedding API (768 dims) |
+| Vector DB     | Milvus (HNSW index)             |
+| Orchestration | LangGraph                       |
+| Web Search    | FireCrawl                       |
+| Backend       | FastAPI + Python 3.10           |
+| Frontend      | React + Vite                    |
