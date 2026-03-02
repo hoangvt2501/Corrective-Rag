@@ -6,7 +6,7 @@
 
 ## Workflow Architecture
 
-![Corrective RAG Workflow](./asset/workflow.gif)
+![Corrective RAG Workflow](./asset/workflow_aizen.gif)
 
 ### Các bước xử lý
 
